@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
+	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon-lib/common"
 	"github.com/erigontech/erigon-lib/common/hexutil"
@@ -37,6 +38,74 @@ import (
 )
 
 //go:generate gencodec -type callFrame -field-override callFrameMarshaling -out gen_callframe_json.go
+type op interface {
+	op() vm.OpCode
+}
+
+func (p *baseOp) op() vm.OpCode {
+	return p.Op
+}
+
+type baseOp struct {
+	Sn uint16    `json:"sn,omitempty"`
+	Op vm.OpCode `json:"op"`
+}
+
+// use json friendly hexutility.Bytes alias instead of []byte
+type keccak256Op struct {
+	baseOp
+	Input  hexutil.Bytes `json:"input"`
+	Output hexutil.Bytes `json:"output"`
+}
+
+type sstoreOp struct {
+	baseOp
+	Offset hexutil.Bytes `json:"offset"`
+	OldVal hexutil.Bytes `json:"oldVal"`
+	NewVal hexutil.Bytes `json:"newVal"`
+}
+
+func newKeccak256Op(sn uint16, input []byte, output []byte) *keccak256Op {
+	inputCopy := make([]byte, len(input))
+	copy(inputCopy, input)
+
+	outputCopy := make([]byte, len(output))
+	copy(outputCopy, output)
+
+	return &keccak256Op{
+		baseOp{sn, vm.KECCAK256},
+		inputCopy,
+		outputCopy,
+	}
+}
+
+func newSstoreOp(sn uint16, offset [32]byte, oldVal [32]byte, newVal [32]byte) *sstoreOp {
+	offsetCopy := make([]byte, len(offset))
+	copy(offsetCopy, offset[:])
+
+	oldValCopy := make([]byte, len(oldVal))
+	copy(oldValCopy, oldVal[:])
+
+	newValCopy := make([]byte, len(newVal))
+	copy(newValCopy, newVal[:])
+
+	return &sstoreOp{
+		baseOp{sn, vm.SSTORE},
+		offsetCopy,
+		oldValCopy,
+		newValCopy,
+	}
+}
+
+func (f *callFrame) AddOp(op op) {
+	f.Ops = append(f.Ops, op)
+}
+
+func (t *callTracer) getNextOpSn() uint16 {
+	t.nextOpSn++
+
+	return t.nextOpSn
+}
 
 func init() {
 	register("callTracer", newCallTracer)
@@ -62,6 +131,8 @@ type callFrame struct {
 	Revertal string         `json:"revertReason,omitempty"`
 	Calls    []callFrame    `json:"calls,omitempty" rlp:"optional"`
 	Logs     []callLog      `json:"logs,omitempty" rlp:"optional"`
+	Ops      []op           `json:"ops,omitempty" rlp:"optional"`
+	Sn       uint16         `json:"sn,omitempty" rlp:"optional"`
 	// Placed at end on purpose. The RLP will be decoded to 0 instead of
 	// nil if there are non-empty elements after in the struct.
 	Value *big.Int `json:"value,omitempty" rlp:"optional"`
@@ -116,6 +187,8 @@ type callTracer struct {
 	logIndex    uint64
 	logGaps     map[uint64]int
 	precompiles []bool // keep track of whether scopes are for pre-compiles or not
+	env         *tracing.VMContext
+	nextOpSn    uint16
 }
 
 func defaultCallTracerConfig() callTracerConfig {
@@ -148,6 +221,7 @@ func newCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Tracer, 
 			OnTxEnd:   t.OnTxEnd,
 			OnEnter:   t.OnEnter,
 			OnExit:    t.OnExit,
+			OnOpcode:  t.OnOpcode,
 			OnLog:     t.OnLog,
 		},
 		GetResult: t.GetResult,
@@ -168,6 +242,7 @@ func (t *callTracer) CaptureStart(env *vm.EVM, from common.Address, to common.Ad
 		To:    to,
 		Input: common.CopyBytes(input),
 		Gas:   t.gasLimit, // gas has intrinsicGas already subtracted
+		Sn:    t.getNextOpSn(),
 	}
 	if value != nil {
 		t.callstack[0].Value = value.ToBig()
@@ -210,6 +285,7 @@ func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common
 		To:    to,
 		Input: common.CopyBytes(input),
 		Gas:   gas,
+		Sn:    t.getNextOpSn(),
 	}
 	if value != nil {
 		call.Value = value.ToBig()
@@ -264,6 +340,8 @@ func (t *callTracer) captureEnd(output []byte, gasUsed uint64, err error, revert
 }
 
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from common.Address) {
+	t.env = env
+
 	t.gasLimit = tx.GetGasLimit()
 	t.logIndex = 0
 	t.logGaps = make(map[uint64]int)
@@ -289,6 +367,58 @@ func (t *callTracer) OnTxEnd(receipt *types.Receipt, err error) {
 	}
 	t.logIndex = 0
 	t.logGaps = nil
+}
+
+// See eth/tracers/logger/logger.go for reference implementation.
+func (t *callTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+	op := vm.OpCode(opcode)
+	memory := scope.MemoryData()
+	stack := scope.StackData()
+	contractAddr := scope.Address()
+	stackLen := len(stack)
+
+	switch op {
+	case vm.SSTORE:
+		if stackLen >= 2 {
+			var (
+				offset   = stack[stackLen-1].Bytes32()
+				value    = stack[stackLen-2].Bytes32()
+				oldValue uint256.Int
+			)
+
+			offsetHash := common.Hash(offset)
+			t.env.IntraBlockState.GetState(contractAddr, offsetHash, &oldValue)
+
+			op := newSstoreOp(t.getNextOpSn(), offset, oldValue.Bytes32(), value)
+			t.callstack[len(t.callstack)-1].AddOp(op)
+
+			//log.Info(fmt.Sprintf("Add sstore: %v, ops len: %v", op, len(t.callstack[len(t.callstack)-1].Ops)))
+		}
+	case vm.KECCAK256:
+		if stackLen >= 2 {
+			var (
+				offset = stack[stackLen-1].Uint64()
+				size   = stack[stackLen-2].Uint64()
+				hash   []byte
+			)
+
+			if size == 32 || size == 64 {
+				if len(memory) > int(offset) {
+					data := make([]byte, size)
+					copy(data, memory[offset:offset+size])
+
+					hasher := sha3.NewLegacyKeccak256()
+					hasher.Write(data)
+					hash = hasher.Sum(nil)
+
+					op := newKeccak256Op(t.getNextOpSn(), data, hash)
+					t.callstack[len(t.callstack)-1].AddOp(op)
+
+					//log.Info(fmt.Sprintf("Add keccak256: %v, ops len: %v", op, len(t.callstack[len(t.callstack)-1].Ops)))
+				}
+			}
+		}
+	}
 }
 
 func (t *callTracer) OnLog(log *types.Log) {
@@ -321,6 +451,8 @@ func (t *callTracer) GetResult() (json.RawMessage, error) {
 		return nil, errors.New("incorrect number of top-level calls")
 	}
 	res, err := json.Marshal(t.callstack[0])
+	//log.Info(fmt.Sprintf("GetResult: %v", string(res)))
+
 	if err != nil {
 		return nil, err
 	}
