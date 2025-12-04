@@ -29,6 +29,8 @@ func (c callFrame) MarshalJSON() ([]byte, error) {
 		Logs       []callLog      `json:"logs,omitempty" rlp:"optional"`
 		Value      *hexutil.Big   `json:"value,omitempty" rlp:"optional"`
 		TypeString string         `json:"type"`
+		Ops        []op           `json:"ops,omitempty" rlp:"optional"`
+		Sn         uint16         `json:"sn,omitempty" rlp:"optional"`
 	}
 	var enc callFrame0
 	enc.Type = c.Type
@@ -44,6 +46,8 @@ func (c callFrame) MarshalJSON() ([]byte, error) {
 	enc.Logs = c.Logs
 	enc.Value = (*hexutil.Big)(c.Value)
 	enc.TypeString = c.TypeString()
+	enc.Ops = c.Ops
+	enc.Sn = c.Sn
 	return json.Marshal(&enc)
 }
 
@@ -62,6 +66,8 @@ func (c *callFrame) UnmarshalJSON(input []byte) error {
 		Calls    []callFrame     `json:"calls,omitempty" rlp:"optional"`
 		Logs     []callLog       `json:"logs,omitempty" rlp:"optional"`
 		Value    *hexutil.Big    `json:"value,omitempty" rlp:"optional"`
+		Ops      []op            `json:"ops,omitempty" rlp:"optional"`
+		Sn       uint16          `json:"sn,omitempty" rlp:"optional"`
 	}
 	var dec callFrame0
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -103,5 +109,9 @@ func (c *callFrame) UnmarshalJSON(input []byte) error {
 	if dec.Value != nil {
 		c.Value = (*big.Int)(dec.Value)
 	}
+	if dec.Ops != nil {
+		c.Ops = dec.Ops
+	}
+	c.Sn = dec.Sn
 	return nil
 }
